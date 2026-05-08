@@ -125,6 +125,11 @@ CORS_ALLOWED_ORIGINS = [
     if origin.strip()
 ]
 
+SOURCE_ARCHIVE_ROOT = env.path(
+    "SOURCE_ARCHIVE_ROOT",
+    default=BASE_DIR / "storage" / "source_archives",
+)
+
 AWS_STORAGE_BUCKET_NAME = env("AWS_STORAGE_BUCKET_NAME", default="")
 AWS_ACCESS_KEY_ID = env("AWS_ACCESS_KEY_ID", default="")
 AWS_SECRET_ACCESS_KEY = env("AWS_SECRET_ACCESS_KEY", default="")
