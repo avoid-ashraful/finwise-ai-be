@@ -5,6 +5,8 @@ from .views import (
     InternalReviewDecisionCreateView,
     InternalReviewTaskCreateView,
     InternalReviewTaskListView,
+    InternalVariantDetailView,
+    InternalVariantListView,
     PublicCardDetailView,
     PublicCardListView,
 )
@@ -33,5 +35,15 @@ urlpatterns = [
         "v1/internal/cards/<uuid:card_id>/publish/",
         InternalPublishView.as_view(),
         name="internal-card-publish",
+    ),
+    path(
+        "v1/internal/cards/<uuid:card_id>/variants/",
+        InternalVariantListView.as_view(),
+        name="internal-variant-list",
+    ),
+    path(
+        "v1/internal/cards/<uuid:card_id>/variants/<uuid:variant_id>/",
+        InternalVariantDetailView.as_view(),
+        name="internal-variant-detail",
     ),
 ]

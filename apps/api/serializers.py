@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from apps.catalog.models import CreditCard
+from apps.catalog.models import CreditCard, Fee, OfferVariant
 from apps.core.enums import ExtractedFactStatusChoices, ReviewDecisionChoices
 from apps.extraction.models import ExtractedFact, ReviewTask
 
@@ -153,3 +153,39 @@ class PublishResponseSerializer(serializers.Serializer):
     version = serializers.IntegerField()
     status = serializers.CharField()
     fee_count = serializers.IntegerField()
+
+
+class InternalVariantListItemSerializer(serializers.ModelSerializer):
+    fee_count = serializers.IntegerField()
+
+    class Meta:
+        model = OfferVariant
+        fields = ["id", "version", "status", "effective_from", "published_at", "fee_count"]
+
+
+class PrimarySourceDocumentSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    url = serializers.CharField()
+
+
+class InternalVariantFeeSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Fee
+        fields = ["kind", "amount_min", "amount_max", "currency", "frequency", "source_locator"]
+
+
+class InternalVariantDetailSerializer(serializers.ModelSerializer):
+    primary_source_document = PrimarySourceDocumentSerializer(read_only=True)
+    fees = InternalVariantFeeSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = OfferVariant
+        fields = [
+            "id",
+            "version",
+            "status",
+            "effective_from",
+            "published_at",
+            "primary_source_document",
+            "fees",
+        ]

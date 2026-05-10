@@ -1,5 +1,5 @@
 from django.db import transaction
-from django.db.models import OuterRef, Prefetch, Subquery
+from django.db.models import Count, OuterRef, Prefetch, Subquery
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
@@ -7,7 +7,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.catalog.models import CreditCard
+from apps.catalog.models import CreditCard, OfferVariant
 from apps.core.enums import (
     CardStatusChoices,
     ExtractedFactStatusChoices,
@@ -25,6 +25,8 @@ from .serializers import (
     CreateReviewTaskRequestSerializer,
     CreateReviewTaskResponseSerializer,
     InternalReviewTaskSerializer,
+    InternalVariantDetailSerializer,
+    InternalVariantListItemSerializer,
     PublicCardDetailSerializer,
     PublicCardListSerializer,
     PublishResponseSerializer,
@@ -195,6 +197,31 @@ class InternalPublishView(APIView):
             }
         )
         return Response(response_serializer.data, status=status.HTTP_201_CREATED)
+
+
+class InternalVariantListView(generics.ListAPIView):
+    serializer_class = InternalVariantListItemSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return (
+            OfferVariant.objects.filter(card_id=self.kwargs["card_id"])
+            .annotate(fee_count=Count("fees"))
+            .order_by("-version")
+        )
+
+
+class InternalVariantDetailView(generics.RetrieveAPIView):
+    serializer_class = InternalVariantDetailSerializer
+    permission_classes = [IsAuthenticated]
+    lookup_url_kwarg = "variant_id"
+
+    def get_queryset(self):
+        return (
+            OfferVariant.objects.filter(card_id=self.kwargs["card_id"])
+            .select_related("primary_source_document")
+            .prefetch_related("fees")
+        )
 
 
 def _fact_status_for_decision(decision_value):
