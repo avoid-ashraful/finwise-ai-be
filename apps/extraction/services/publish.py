@@ -4,12 +4,13 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
-from apps.catalog.models import Fee, OfferVariant
+from apps.catalog.models import Fee, OfferVariant, RewardScheme
 from apps.core.enums import (
     ExtractedFactStatusChoices,
     FeeFrequencyChoices,
     FeeKindChoices,
     OfferVariantStatusChoices,
+    RewardSchemeKindChoices,
 )
 from apps.extraction.models import ExtractedFact
 
@@ -27,6 +28,11 @@ FEE_FIELD_MAPPING = {
         "frequency": FeeFrequencyChoices.ONE_TIME,
     },
 }
+REWARD_SCHEME_FIELD_MAPPING = {
+    "rewards.cashback.base_rate": {"kind": RewardSchemeKindChoices.CASHBACK},
+    "rewards.points.base_rate": {"kind": RewardSchemeKindChoices.POINTS},
+    "rewards.miles.base_rate": {"kind": RewardSchemeKindChoices.MILES},
+}
 
 
 @transaction.atomic
@@ -42,7 +48,10 @@ def publish_variant_from_facts(card_id, fact_ids, user):
     for fact in facts:
         if fact.status not in PUBLISHABLE_FACT_STATUSES:
             raise ValidationError("All facts must be publishable before publishing.")
-        if fact.field_schema.field_path not in FEE_FIELD_MAPPING:
+        if fact.field_schema.field_path not in {
+            *FEE_FIELD_MAPPING,
+            *REWARD_SCHEME_FIELD_MAPPING,
+        }:
             raise ValidationError(
                 f"Unsupported fact field for publishing: {fact.field_schema.field_path}"
             )
@@ -75,7 +84,7 @@ def publish_variant_from_facts(card_id, fact_ids, user):
     )
 
     for fact in facts:
-        _create_fee_from_fact(offer_variant=variant, fact=fact)
+        _apply_fact_to_variant(offer_variant=variant, fact=fact)
         fact.applied_to_offer_variant = variant
         fact.save(update_fields=["applied_to_offer_variant", "updated_at"])
 
@@ -95,4 +104,38 @@ def _create_fee_from_fact(*, offer_variant, fact):
         frequency=mapping["frequency"],
         source_document=fact.source_document,
         extracted_fact=fact,
+        source_locator=_build_source_locator(fact),
     )
+
+
+def _apply_fact_to_variant(*, offer_variant, fact):
+    if fact.field_schema.field_path in FEE_FIELD_MAPPING:
+        _create_fee_from_fact(offer_variant=offer_variant, fact=fact)
+        return
+    if fact.field_schema.field_path in REWARD_SCHEME_FIELD_MAPPING:
+        _upsert_reward_scheme_from_fact(offer_variant=offer_variant, fact=fact)
+        return
+    raise ValidationError(
+        f"Unsupported fact field for publishing: {fact.field_schema.field_path}"
+    )
+
+
+def _upsert_reward_scheme_from_fact(*, offer_variant, fact):
+    mapping = REWARD_SCHEME_FIELD_MAPPING[fact.field_schema.field_path]
+    normalized_value = fact.value_normalized
+    RewardScheme.objects.update_or_create(
+        offer_variant=offer_variant,
+        kind=mapping["kind"],
+        defaults={
+            "base_earn_rate": Decimal(str(normalized_value["value"])),
+            "earn_unit": normalized_value.get("unit", ""),
+            "source_document": fact.source_document,
+            "source_locator": _build_source_locator(fact),
+        },
+    )
+
+
+def _build_source_locator(fact):
+    if fact.page_no is None:
+        return ""
+    return f"page={fact.page_no}"

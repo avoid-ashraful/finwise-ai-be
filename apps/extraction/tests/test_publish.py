@@ -6,7 +6,7 @@ from django.utils import timezone
 
 from apps.accounts.factories import UserFactory
 from apps.catalog.factories import BankFactory
-from apps.catalog.models import CreditCard, Fee, OfferVariant
+from apps.catalog.models import CreditCard, Fee, OfferVariant, RewardScheme
 from apps.core.enums import (
     CardStatusChoices,
     ExtractedFactStatusChoices,
@@ -53,7 +53,8 @@ class TestPublishVariantFromFacts:
         self,
         *,
         field_path: str,
-        amount: str,
+        amount: str = "1.00",
+        value_normalized=None,
         status=ExtractedFactStatusChoices.APPROVED,
     ):
         schema, _ = FieldSchema.objects.get_or_create(
@@ -69,7 +70,7 @@ class TestPublishVariantFromFacts:
             source_document=self.document,
             field_schema=schema,
             value_text=amount,
-            value_normalized={"value": amount, "currency": "BDT"},
+            value_normalized=value_normalized or {"value": amount, "currency": "BDT"},
             confidence=Decimal("0.9800"),
             status=status,
         )
@@ -154,3 +155,34 @@ class TestPublishVariantFromFacts:
 
         assert OfferVariant.objects.count() == 0
         assert Fee.objects.count() == 0
+
+    def test_publishes_reward_scheme_rows_from_reward_facts(self):
+        cashback_fact = self._create_fact(
+            field_path="rewards.cashback.base_rate",
+            amount="5.00",
+            value_normalized={"value": "5.00", "unit": "% per spend"},
+        )
+        points_fact = self._create_fact(
+            field_path="rewards.points.base_rate",
+            amount="1.50",
+            value_normalized={"value": "1.50", "unit": "points per 100 BDT"},
+        )
+
+        variant = publish_variant_from_facts(
+            card_id=self.card.id,
+            fact_ids=[cashback_fact.id, points_fact.id],
+            user=self.user,
+        )
+
+        cashback_scheme = RewardScheme.objects.get(
+            offer_variant=variant,
+            kind="CASHBACK",
+        )
+        points_scheme = RewardScheme.objects.get(
+            offer_variant=variant,
+            kind="POINTS",
+        )
+        assert cashback_scheme.base_earn_rate == Decimal("5.0000")
+        assert cashback_scheme.earn_unit == "% per spend"
+        assert points_scheme.base_earn_rate == Decimal("1.5000")
+        assert points_scheme.earn_unit == "points per 100 BDT"
