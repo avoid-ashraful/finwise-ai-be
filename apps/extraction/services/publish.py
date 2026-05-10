@@ -4,12 +4,19 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
-from apps.catalog.models import EligibilityRule, Fee, OfferVariant, RewardScheme
+from apps.catalog.models import (
+    EligibilityRule,
+    Fee,
+    LoungeAccessRule,
+    OfferVariant,
+    RewardScheme,
+)
 from apps.core.enums import (
     ApplicantTypeChoices,
     ExtractedFactStatusChoices,
     FeeFrequencyChoices,
     FeeKindChoices,
+    LoungeGeographyChoices,
     OfferVariantStatusChoices,
     RewardSchemeKindChoices,
 )
@@ -45,6 +52,14 @@ ELIGIBILITY_FIELD_MAPPING = {
         "applicant_type": ApplicantTypeChoices.BUSINESS_OWNER,
     },
 }
+LOUNGE_ACCESS_FIELD_MAPPING = {
+    "lounge.domestic.visit_count": {
+        "geography_scope": LoungeGeographyChoices.DOMESTIC,
+    },
+    "lounge.international.visit_count": {
+        "geography_scope": LoungeGeographyChoices.INTERNATIONAL,
+    },
+}
 
 
 @transaction.atomic
@@ -64,6 +79,7 @@ def publish_variant_from_facts(card_id, fact_ids, user):
             *FEE_FIELD_MAPPING,
             *REWARD_SCHEME_FIELD_MAPPING,
             *ELIGIBILITY_FIELD_MAPPING,
+            *LOUNGE_ACCESS_FIELD_MAPPING,
         }:
             raise ValidationError(
                 f"Unsupported fact field for publishing: {fact.field_schema.field_path}"
@@ -131,6 +147,9 @@ def _apply_fact_to_variant(*, offer_variant, fact):
     if fact.field_schema.field_path in ELIGIBILITY_FIELD_MAPPING:
         _upsert_eligibility_rule_from_fact(offer_variant=offer_variant, fact=fact)
         return
+    if fact.field_schema.field_path in LOUNGE_ACCESS_FIELD_MAPPING:
+        _upsert_lounge_access_rule_from_fact(offer_variant=offer_variant, fact=fact)
+        return
     raise ValidationError(
         f"Unsupported fact field for publishing: {fact.field_schema.field_path}"
     )
@@ -159,6 +178,23 @@ def _upsert_eligibility_rule_from_fact(*, offer_variant, fact):
         applicant_type=mapping["applicant_type"],
         defaults={
             "min_monthly_income_bdt": Decimal(str(normalized_value["value"])),
+            "source_document": fact.source_document,
+            "source_locator": _build_source_locator(fact),
+            "extracted_fact": fact,
+        },
+    )
+
+
+def _upsert_lounge_access_rule_from_fact(*, offer_variant, fact):
+    mapping = LOUNGE_ACCESS_FIELD_MAPPING[fact.field_schema.field_path]
+    normalized_value = fact.value_normalized
+    LoungeAccessRule.objects.update_or_create(
+        offer_variant=offer_variant,
+        geography_scope=mapping["geography_scope"],
+        defaults={
+            "program_name": normalized_value.get("program", "General lounge access"),
+            "visit_count": normalized_value.get("value"),
+            "visit_period": normalized_value.get("period", ""),
             "source_document": fact.source_document,
             "source_locator": _build_source_locator(fact),
             "extracted_fact": fact,

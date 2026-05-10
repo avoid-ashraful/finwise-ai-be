@@ -6,7 +6,14 @@ from django.utils import timezone
 
 from apps.accounts.factories import UserFactory
 from apps.catalog.factories import BankFactory
-from apps.catalog.models import CreditCard, EligibilityRule, Fee, OfferVariant, RewardScheme
+from apps.catalog.models import (
+    CreditCard,
+    EligibilityRule,
+    Fee,
+    LoungeAccessRule,
+    OfferVariant,
+    RewardScheme,
+)
 from apps.core.enums import (
     CardStatusChoices,
     ExtractedFactStatusChoices,
@@ -215,3 +222,44 @@ class TestPublishVariantFromFacts:
         )
         assert salaried_rule.min_monthly_income_bdt == Decimal("60000.00")
         assert business_owner_rule.min_monthly_income_bdt == Decimal("120000.00")
+
+    def test_publishes_lounge_access_rules_from_visit_facts(self):
+        domestic_fact = self._create_fact(
+            field_path="lounge.domestic.visit_count",
+            amount="8",
+            value_normalized={
+                "value": 8,
+                "period": "PER_YEAR",
+                "program": "EBL LoungeKey",
+            },
+        )
+        international_fact = self._create_fact(
+            field_path="lounge.international.visit_count",
+            amount="4",
+            value_normalized={
+                "value": 4,
+                "period": "PER_QUARTER",
+                "program": "Priority Pass",
+            },
+        )
+
+        variant = publish_variant_from_facts(
+            card_id=self.card.id,
+            fact_ids=[domestic_fact.id, international_fact.id],
+            user=self.user,
+        )
+
+        domestic_rule = LoungeAccessRule.objects.get(
+            offer_variant=variant,
+            geography_scope="DOMESTIC",
+        )
+        international_rule = LoungeAccessRule.objects.get(
+            offer_variant=variant,
+            geography_scope="INTERNATIONAL",
+        )
+        assert domestic_rule.program_name == "EBL LoungeKey"
+        assert domestic_rule.visit_count == 8
+        assert domestic_rule.visit_period == "PER_YEAR"
+        assert international_rule.program_name == "Priority Pass"
+        assert international_rule.visit_count == 4
+        assert international_rule.visit_period == "PER_QUARTER"
