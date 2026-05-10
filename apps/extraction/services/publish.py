@@ -7,6 +7,7 @@ from django.utils import timezone
 from apps.catalog.models import (
     EligibilityRule,
     Fee,
+    InterestRate,
     LoungeAccessRule,
     OfferVariant,
     RewardScheme,
@@ -16,6 +17,7 @@ from apps.core.enums import (
     ExtractedFactStatusChoices,
     FeeFrequencyChoices,
     FeeKindChoices,
+    InterestRateKindChoices,
     LoungeGeographyChoices,
     OfferVariantStatusChoices,
     RewardSchemeKindChoices,
@@ -60,6 +62,23 @@ LOUNGE_ACCESS_FIELD_MAPPING = {
         "geography_scope": LoungeGeographyChoices.INTERNATIONAL,
     },
 }
+INTEREST_RATE_FIELD_MAPPING = {
+    "interest_rates.purchase.apr_yearly": {
+        "kind": InterestRateKindChoices.PURCHASE,
+    },
+    "interest_rates.cash_advance.apr_yearly": {
+        "kind": InterestRateKindChoices.CASH_ADVANCE,
+    },
+    "interest_rates.foreign.apr_yearly": {
+        "kind": InterestRateKindChoices.FOREIGN,
+    },
+    "interest_rates.balance_transfer.apr_yearly": {
+        "kind": InterestRateKindChoices.BALANCE_TRANSFER,
+    },
+    "interest_rates.installment.apr_yearly": {
+        "kind": InterestRateKindChoices.INSTALLMENT,
+    },
+}
 
 
 @transaction.atomic
@@ -80,6 +99,7 @@ def publish_variant_from_facts(card_id, fact_ids, user):
             *REWARD_SCHEME_FIELD_MAPPING,
             *ELIGIBILITY_FIELD_MAPPING,
             *LOUNGE_ACCESS_FIELD_MAPPING,
+            *INTEREST_RATE_FIELD_MAPPING,
         }:
             raise ValidationError(
                 f"Unsupported fact field for publishing: {fact.field_schema.field_path}"
@@ -150,6 +170,9 @@ def _apply_fact_to_variant(*, offer_variant, fact):
     if fact.field_schema.field_path in LOUNGE_ACCESS_FIELD_MAPPING:
         _upsert_lounge_access_rule_from_fact(offer_variant=offer_variant, fact=fact)
         return
+    if fact.field_schema.field_path in INTEREST_RATE_FIELD_MAPPING:
+        _upsert_interest_rate_from_fact(offer_variant=offer_variant, fact=fact)
+        return
     raise ValidationError(
         f"Unsupported fact field for publishing: {fact.field_schema.field_path}"
     )
@@ -195,6 +218,21 @@ def _upsert_lounge_access_rule_from_fact(*, offer_variant, fact):
             "program_name": normalized_value.get("program", "General lounge access"),
             "visit_count": normalized_value.get("value"),
             "visit_period": normalized_value.get("period", ""),
+            "source_document": fact.source_document,
+            "source_locator": _build_source_locator(fact),
+            "extracted_fact": fact,
+        },
+    )
+
+
+def _upsert_interest_rate_from_fact(*, offer_variant, fact):
+    mapping = INTEREST_RATE_FIELD_MAPPING[fact.field_schema.field_path]
+    normalized_value = fact.value_normalized
+    InterestRate.objects.update_or_create(
+        offer_variant=offer_variant,
+        kind=mapping["kind"],
+        defaults={
+            "apr_yearly_pct": Decimal(str(normalized_value["value"])),
             "source_document": fact.source_document,
             "source_locator": _build_source_locator(fact),
             "extracted_fact": fact,

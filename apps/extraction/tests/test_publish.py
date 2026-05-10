@@ -10,6 +10,7 @@ from apps.catalog.models import (
     CreditCard,
     EligibilityRule,
     Fee,
+    InterestRate,
     LoungeAccessRule,
     OfferVariant,
     RewardScheme,
@@ -263,3 +264,32 @@ class TestPublishVariantFromFacts:
         assert international_rule.program_name == "Priority Pass"
         assert international_rule.visit_count == 4
         assert international_rule.visit_period == "PER_QUARTER"
+
+    def test_publishes_interest_rates_from_apr_facts(self):
+        purchase_fact = self._create_fact(
+            field_path="interest_rates.purchase.apr_yearly",
+            amount="36.00",
+            value_normalized={"value": "36.00"},
+        )
+        cash_advance_fact = self._create_fact(
+            field_path="interest_rates.cash_advance.apr_yearly",
+            amount="38.50",
+            value_normalized={"value": "38.50"},
+        )
+
+        variant = publish_variant_from_facts(
+            card_id=self.card.id,
+            fact_ids=[purchase_fact.id, cash_advance_fact.id],
+            user=self.user,
+        )
+
+        purchase_rate = InterestRate.objects.get(
+            offer_variant=variant,
+            kind="PURCHASE",
+        )
+        cash_advance_rate = InterestRate.objects.get(
+            offer_variant=variant,
+            kind="CASH_ADVANCE",
+        )
+        assert purchase_rate.apr_yearly_pct == Decimal("36.0000")
+        assert cash_advance_rate.apr_yearly_pct == Decimal("38.5000")
