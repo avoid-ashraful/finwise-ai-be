@@ -6,7 +6,7 @@ from django.utils import timezone
 
 from apps.accounts.factories import UserFactory
 from apps.catalog.factories import BankFactory
-from apps.catalog.models import CreditCard, Fee, OfferVariant, RewardScheme
+from apps.catalog.models import CreditCard, EligibilityRule, Fee, OfferVariant, RewardScheme
 from apps.core.enums import (
     CardStatusChoices,
     ExtractedFactStatusChoices,
@@ -186,3 +186,32 @@ class TestPublishVariantFromFacts:
         assert cashback_scheme.earn_unit == "% per spend"
         assert points_scheme.base_earn_rate == Decimal("1.5000")
         assert points_scheme.earn_unit == "points per 100 BDT"
+
+    def test_publishes_eligibility_rules_from_income_facts(self):
+        salaried_fact = self._create_fact(
+            field_path="eligibility.salaried.min_monthly_income",
+            amount="60000.00",
+            value_normalized={"value": "60000.00"},
+        )
+        business_owner_fact = self._create_fact(
+            field_path="eligibility.business_owner.min_monthly_income",
+            amount="120000.00",
+            value_normalized={"value": "120000.00"},
+        )
+
+        variant = publish_variant_from_facts(
+            card_id=self.card.id,
+            fact_ids=[salaried_fact.id, business_owner_fact.id],
+            user=self.user,
+        )
+
+        salaried_rule = EligibilityRule.objects.get(
+            offer_variant=variant,
+            applicant_type="SALARIED",
+        )
+        business_owner_rule = EligibilityRule.objects.get(
+            offer_variant=variant,
+            applicant_type="BUSINESS_OWNER",
+        )
+        assert salaried_rule.min_monthly_income_bdt == Decimal("60000.00")
+        assert business_owner_rule.min_monthly_income_bdt == Decimal("120000.00")

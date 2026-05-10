@@ -4,8 +4,9 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
-from apps.catalog.models import Fee, OfferVariant, RewardScheme
+from apps.catalog.models import EligibilityRule, Fee, OfferVariant, RewardScheme
 from apps.core.enums import (
+    ApplicantTypeChoices,
     ExtractedFactStatusChoices,
     FeeFrequencyChoices,
     FeeKindChoices,
@@ -33,6 +34,17 @@ REWARD_SCHEME_FIELD_MAPPING = {
     "rewards.points.base_rate": {"kind": RewardSchemeKindChoices.POINTS},
     "rewards.miles.base_rate": {"kind": RewardSchemeKindChoices.MILES},
 }
+ELIGIBILITY_FIELD_MAPPING = {
+    "eligibility.salaried.min_monthly_income": {
+        "applicant_type": ApplicantTypeChoices.SALARIED,
+    },
+    "eligibility.self_employed.min_monthly_income": {
+        "applicant_type": ApplicantTypeChoices.SELF_EMPLOYED,
+    },
+    "eligibility.business_owner.min_monthly_income": {
+        "applicant_type": ApplicantTypeChoices.BUSINESS_OWNER,
+    },
+}
 
 
 @transaction.atomic
@@ -51,6 +63,7 @@ def publish_variant_from_facts(card_id, fact_ids, user):
         if fact.field_schema.field_path not in {
             *FEE_FIELD_MAPPING,
             *REWARD_SCHEME_FIELD_MAPPING,
+            *ELIGIBILITY_FIELD_MAPPING,
         }:
             raise ValidationError(
                 f"Unsupported fact field for publishing: {fact.field_schema.field_path}"
@@ -115,6 +128,9 @@ def _apply_fact_to_variant(*, offer_variant, fact):
     if fact.field_schema.field_path in REWARD_SCHEME_FIELD_MAPPING:
         _upsert_reward_scheme_from_fact(offer_variant=offer_variant, fact=fact)
         return
+    if fact.field_schema.field_path in ELIGIBILITY_FIELD_MAPPING:
+        _upsert_eligibility_rule_from_fact(offer_variant=offer_variant, fact=fact)
+        return
     raise ValidationError(
         f"Unsupported fact field for publishing: {fact.field_schema.field_path}"
     )
@@ -131,6 +147,21 @@ def _upsert_reward_scheme_from_fact(*, offer_variant, fact):
             "earn_unit": normalized_value.get("unit", ""),
             "source_document": fact.source_document,
             "source_locator": _build_source_locator(fact),
+        },
+    )
+
+
+def _upsert_eligibility_rule_from_fact(*, offer_variant, fact):
+    mapping = ELIGIBILITY_FIELD_MAPPING[fact.field_schema.field_path]
+    normalized_value = fact.value_normalized
+    EligibilityRule.objects.update_or_create(
+        offer_variant=offer_variant,
+        applicant_type=mapping["applicant_type"],
+        defaults={
+            "min_monthly_income_bdt": Decimal(str(normalized_value["value"])),
+            "source_document": fact.source_document,
+            "source_locator": _build_source_locator(fact),
+            "extracted_fact": fact,
         },
     )
 
