@@ -2,7 +2,9 @@ from rest_framework import serializers
 
 from apps.catalog.models import CreditCard, Fee, OfferVariant
 from apps.core.enums import ExtractedFactStatusChoices, ReviewDecisionChoices
-from apps.extraction.models import ExtractedFact, ReviewTask
+from apps.crawl.models import CrawlJob, CrawlRun
+from apps.extraction.models import ExtractedFact, ExtractionPrompt, ExtractionRun, ReviewTask
+from apps.sources.models import BankDataSource, SourceDocument
 
 
 class BankSummarySerializer(serializers.Serializer):
@@ -214,3 +216,150 @@ class IngestFactResponseItemSerializer(serializers.Serializer):
 
 class IngestFactsResponseSerializer(serializers.Serializer):
     created = IngestFactResponseItemSerializer(many=True)
+
+
+class CrawlJobDataSourceSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = BankDataSource
+        fields = ["id", "kind", "discovery_url", "strategy_key"]
+
+
+class CrawlJobSerializer(serializers.ModelSerializer):
+    data_source = CrawlJobDataSourceSerializer(read_only=True)
+
+    class Meta:
+        model = CrawlJob
+        fields = [
+            "id",
+            "status",
+            "attempts",
+            "fetcher_name",
+            "error_class",
+            "error_message",
+            "produced_source_document_id",
+            "data_source",
+        ]
+
+
+class CrawlRunListItemSerializer(serializers.ModelSerializer):
+    stats = serializers.JSONField(source="stats_json")
+
+    class Meta:
+        model = CrawlRun
+        fields = ["id", "trigger_type", "status", "started_at", "finished_at", "stats"]
+
+
+class CrawlRunDetailSerializer(serializers.ModelSerializer):
+    stats = serializers.JSONField(source="stats_json")
+    jobs = CrawlJobSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = CrawlRun
+        fields = [
+            "id",
+            "trigger_type",
+            "status",
+            "started_at",
+            "finished_at",
+            "stats",
+            "jobs",
+        ]
+
+
+class CreateCrawlRunRequestSerializer(serializers.Serializer):
+    trigger_type = serializers.CharField()
+    data_source_ids = serializers.ListField(
+        child=serializers.UUIDField(),
+        allow_empty=False,
+        required=False,
+    )
+
+
+class SourceDocumentSummarySerializer(serializers.ModelSerializer):
+    extraction_run_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = SourceDocument
+        fields = [
+            "id",
+            "url",
+            "final_url",
+            "mime",
+            "fetch_method",
+            "version",
+            "byte_size",
+            "extraction_run_count",
+        ]
+
+
+class SourceDocumentUploadRequestSerializer(serializers.Serializer):
+    bank_id = serializers.UUIDField()
+    url = serializers.URLField()
+    data_source_id = serializers.UUIDField(required=False, allow_null=True)
+    file = serializers.FileField()
+
+
+class ExtractionPromptSummarySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ExtractionPrompt
+        fields = ["id", "key", "version"]
+
+
+class ExtractionRunSummarySerializer(serializers.ModelSerializer):
+    prompt = ExtractionPromptSummarySerializer(read_only=True)
+    facts_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = ExtractionRun
+        fields = ["id", "status", "model_id", "prompt", "facts_count"]
+
+
+class ExtractionRunDetailSerializer(serializers.ModelSerializer):
+    prompt = ExtractionPromptSummarySerializer(read_only=True)
+    facts_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = ExtractionRun
+        fields = [
+            "id",
+            "status",
+            "model_id",
+            "prompt",
+            "facts_count",
+            "started_at",
+            "finished_at",
+            "error_message",
+        ]
+
+
+class CreateExtractionRunRequestSerializer(serializers.Serializer):
+    prompt_id = serializers.UUIDField()
+    model_id = serializers.CharField()
+
+
+class DashboardLatestCrawlRunSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    status = serializers.CharField()
+
+
+class DashboardSummarySerializer(serializers.Serializer):
+    source_documents_total = serializers.IntegerField()
+    extraction_runs_running = serializers.IntegerField()
+    review_tasks_open = serializers.IntegerField()
+    pending_facts = serializers.IntegerField()
+    published_variants = serializers.IntegerField()
+    latest_crawl_run = DashboardLatestCrawlRunSerializer(allow_null=True)
+
+
+class CardAuditCardSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    slug = serializers.CharField()
+    name = serializers.CharField(source="display_name")
+
+
+class CardAuditResponseSerializer(serializers.Serializer):
+    card = CardAuditCardSerializer()
+    source_documents = SourceDocumentSummarySerializer(many=True)
+    extraction_runs = ExtractionRunSummarySerializer(many=True)
+    review_tasks = InternalReviewTaskSerializer(many=True)
+    variants = InternalVariantListItemSerializer(many=True)

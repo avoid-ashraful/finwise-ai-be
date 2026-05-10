@@ -8,15 +8,23 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.catalog.models import CreditCard, OfferVariant
+from apps.catalog.models import Bank, CreditCard, OfferVariant
 from apps.core.enums import (
     CardStatusChoices,
     ExtractedFactStatusChoices,
+    ExtractionRunStatusChoices,
+    FetchMethodChoices,
+    OfferVariantStatusChoices,
     ReviewDecisionChoices,
     ReviewTaskStatusChoices,
 )
+from apps.crawl.models import CrawlRun
+from apps.crawl.services import create_crawl_run
+from apps.crawl.storage.document_writer import write_source_document
+from apps.crawl.tasks import run_crawl_run
 from apps.extraction.models import (
     ExtractedFact,
+    ExtractionPrompt,
     ExtractionRun,
     FieldSchema,
     ReviewDecision,
@@ -25,13 +33,22 @@ from apps.extraction.models import (
 from apps.extraction.services.fact_persistence import persist_extracted_fact
 from apps.extraction.services.publish import publish_variant_from_facts
 from apps.extraction.services.review_queue import build_review_tasks
+from apps.sources.models import BankDataSource, SourceDocument
 
 from .serializers import (
+    CardAuditResponseSerializer,
+    CrawlRunDetailSerializer,
+    CrawlRunListItemSerializer,
+    CreateCrawlRunRequestSerializer,
+    CreateExtractionRunRequestSerializer,
     CreatePublishRequestSerializer,
     CreateReviewDecisionRequestSerializer,
     CreateReviewDecisionResponseSerializer,
     CreateReviewTaskRequestSerializer,
     CreateReviewTaskResponseSerializer,
+    DashboardSummarySerializer,
+    ExtractionRunDetailSerializer,
+    ExtractionRunSummarySerializer,
     IngestFactsRequestSerializer,
     IngestFactsResponseSerializer,
     InternalReviewTaskSerializer,
@@ -40,7 +57,212 @@ from .serializers import (
     PublicCardDetailSerializer,
     PublicCardListSerializer,
     PublishResponseSerializer,
+    SourceDocumentSummarySerializer,
+    SourceDocumentUploadRequestSerializer,
 )
+
+
+class InternalCrawlRunListView(generics.ListCreateAPIView):
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return CrawlRun.objects.order_by("-created_at")
+
+    def get_serializer_class(self):
+        if self.request.method == "POST":
+            return CreateCrawlRunRequestSerializer
+        return CrawlRunListItemSerializer
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        run = create_crawl_run(
+            trigger_type=serializer.validated_data["trigger_type"],
+            triggered_by=request.user,
+            data_source_ids=serializer.validated_data.get("data_source_ids"),
+        )
+        run_crawl_run.delay(str(run.id))
+        run.refresh_from_db()
+        response_serializer = CrawlRunDetailSerializer(run)
+        return Response(response_serializer.data, status=status.HTTP_201_CREATED)
+
+
+class InternalCrawlRunDetailView(generics.RetrieveAPIView):
+    serializer_class = CrawlRunDetailSerializer
+    permission_classes = [IsAuthenticated]
+    lookup_url_kwarg = "run_id"
+
+    def get_queryset(self):
+        return CrawlRun.objects.prefetch_related("jobs__data_source").order_by("-created_at")
+
+
+class InternalSourceDocumentUploadView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        serializer = SourceDocumentUploadRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        bank = get_object_or_404(Bank, id=serializer.validated_data["bank_id"])
+        data_source_id = serializer.validated_data.get("data_source_id")
+        data_source = None
+        if data_source_id:
+            data_source = get_object_or_404(BankDataSource, id=data_source_id, bank=bank)
+
+        uploaded_file = serializer.validated_data["file"]
+        document = write_source_document(
+            bank=bank,
+            data_source=data_source,
+            url=serializer.validated_data["url"],
+            final_url=serializer.validated_data["url"],
+            content=uploaded_file.read(),
+            fetched_at=timezone.now(),
+            fetch_method=FetchMethodChoices.MANUAL_UPLOAD,
+            mime=getattr(uploaded_file, "content_type", "application/octet-stream"),
+            http_status=None,
+        )
+        return Response(
+            {
+                "id": document.id,
+                "url": document.url,
+                "final_url": document.final_url,
+                "mime": document.mime,
+                "fetch_method": document.fetch_method,
+                "version": document.version,
+                "byte_size": document.byte_size,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class InternalSourceDocumentDetailView(generics.RetrieveAPIView):
+    serializer_class = SourceDocumentSummarySerializer
+    permission_classes = [IsAuthenticated]
+    lookup_url_kwarg = "document_id"
+
+    def get_queryset(self):
+        return SourceDocument.objects.annotate(
+            extraction_run_count=Count("extraction_runs")
+        ).order_by("-created_at")
+
+
+class InternalExtractionRunListCreateView(generics.ListCreateAPIView):
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return (
+            ExtractionRun.objects.filter(source_document_id=self.kwargs["document_id"])
+            .select_related("prompt")
+            .annotate(facts_count=Count("facts"))
+            .order_by("-created_at")
+        )
+
+    def get_serializer_class(self):
+        if self.request.method == "POST":
+            return CreateExtractionRunRequestSerializer
+        return ExtractionRunSummarySerializer
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        document = get_object_or_404(SourceDocument, id=self.kwargs["document_id"])
+        prompt = get_object_or_404(ExtractionPrompt, id=serializer.validated_data["prompt_id"])
+        run = ExtractionRun.objects.create(
+            source_document=document,
+            prompt=prompt,
+            model_id=serializer.validated_data["model_id"],
+            status=ExtractionRunStatusChoices.RUNNING,
+            started_at=timezone.now(),
+        )
+        response_serializer = ExtractionRunSummarySerializer(
+            ExtractionRun.objects.select_related("prompt")
+            .annotate(facts_count=Count("facts"))
+            .get(id=run.id)
+        )
+        return Response(response_serializer.data, status=status.HTTP_201_CREATED)
+
+
+class InternalExtractionRunDetailView(generics.RetrieveAPIView):
+    serializer_class = ExtractionRunDetailSerializer
+    permission_classes = [IsAuthenticated]
+    lookup_url_kwarg = "run_id"
+
+    def get_queryset(self):
+        return ExtractionRun.objects.select_related("prompt").annotate(facts_count=Count("facts"))
+
+
+class InternalDashboardView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        latest_crawl_run = CrawlRun.objects.order_by("-created_at").first()
+        payload = {
+            "source_documents_total": SourceDocument.objects.count(),
+            "extraction_runs_running": ExtractionRun.objects.filter(
+                status=ExtractionRunStatusChoices.RUNNING
+            ).count(),
+            "review_tasks_open": ReviewTask.objects.filter(
+                status=ReviewTaskStatusChoices.OPEN
+            ).count(),
+            "pending_facts": ExtractedFact.objects.filter(
+                status=ExtractedFactStatusChoices.PENDING
+            ).count(),
+            "published_variants": OfferVariant.objects.filter(
+                status=OfferVariantStatusChoices.PUBLISHED
+            ).count(),
+            "latest_crawl_run": (
+                {"id": latest_crawl_run.id, "status": latest_crawl_run.status}
+                if latest_crawl_run
+                else None
+            ),
+        }
+        return Response(DashboardSummarySerializer(payload).data)
+
+
+class InternalCardAuditView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, card_id):
+        card = get_object_or_404(
+            CreditCard.objects.select_related("bank"),
+            id=card_id,
+        )
+        review_tasks = list(
+            ReviewTask.objects.filter(card=card)
+            .select_related("card", "source_document")
+            .order_by("-opened_at")
+        )
+        source_document_ids = {task.source_document_id for task in review_tasks}
+        variant_qs = (
+            OfferVariant.objects.filter(card=card)
+            .annotate(fee_count=Count("fees"))
+            .order_by("-version")
+        )
+        source_document_ids.update(
+            variant.primary_source_document_id
+            for variant in variant_qs
+            if variant.primary_source_document_id is not None
+        )
+        source_documents = list(
+            SourceDocument.objects.filter(id__in=source_document_ids)
+            .annotate(extraction_run_count=Count("extraction_runs"))
+            .order_by("-created_at")
+        )
+        extraction_runs = list(
+            ExtractionRun.objects.filter(source_document_id__in=source_document_ids)
+            .select_related("prompt")
+            .annotate(facts_count=Count("facts"))
+            .order_by("-created_at")
+        )
+        payload = {
+            "card": card,
+            "source_documents": source_documents,
+            "extraction_runs": extraction_runs,
+            "review_tasks": review_tasks,
+            "variants": list(variant_qs),
+        }
+        return Response(CardAuditResponseSerializer(payload).data)
 
 
 class PublicCardListView(generics.ListAPIView):
@@ -256,6 +478,10 @@ class InternalExtractionFactIngestView(APIView):
                     )
                     for item in serializer.validated_data["facts"]
                 ]
+                run.status = ExtractionRunStatusChoices.SUCCEEDED
+                run.finished_at = timezone.now()
+                run.error_message = ""
+                run.save(update_fields=["status", "finished_at", "error_message", "updated_at"])
         except (DjangoValidationError, FieldSchema.DoesNotExist) as exc:
             raise serializers.ValidationError({"detail": str(exc)}) from exc
 
