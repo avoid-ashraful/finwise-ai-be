@@ -189,3 +189,28 @@ class InternalVariantDetailSerializer(serializers.ModelSerializer):
             "primary_source_document",
             "fees",
         ]
+
+
+class IngestFactItemSerializer(serializers.Serializer):
+    field_path = serializers.CharField()
+    raw_value = serializers.JSONField()
+    page_no = serializers.IntegerField(required=False, allow_null=True)
+    bbox = serializers.JSONField(required=False, allow_null=True)
+    confidence = serializers.DecimalField(
+        max_digits=5, decimal_places=4, required=False, allow_null=True
+    )
+
+
+class IngestFactsRequestSerializer(serializers.Serializer):
+    facts = IngestFactItemSerializer(many=True, allow_empty=False)
+
+
+class IngestFactResponseItemSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    field_path = serializers.CharField()
+    status = serializers.CharField()
+    value = serializers.JSONField()
+
+
+class IngestFactsResponseSerializer(serializers.Serializer):
+    created = IngestFactResponseItemSerializer(many=True)

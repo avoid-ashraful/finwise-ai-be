@@ -1,6 +1,7 @@
 from django.urls import path
 
 from .views import (
+    InternalExtractionFactIngestView,
     InternalPublishView,
     InternalReviewDecisionCreateView,
     InternalReviewTaskCreateView,
@@ -25,6 +26,11 @@ urlpatterns = [
         "v1/internal/review-tasks/<uuid:task_id>/decisions/",
         InternalReviewDecisionCreateView.as_view(),
         name="internal-review-task-decision-create",
+    ),
+    path(
+        "v1/internal/extraction-runs/<uuid:run_id>/facts/",
+        InternalExtractionFactIngestView.as_view(),
+        name="internal-extraction-fact-ingest",
     ),
     path(
         "v1/internal/cards/<uuid:card_id>/review-tasks/",

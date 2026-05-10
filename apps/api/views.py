@@ -1,8 +1,9 @@
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Count, OuterRef, Prefetch, Subquery
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from rest_framework import generics, status
+from rest_framework import generics, serializers, status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -14,7 +15,14 @@ from apps.core.enums import (
     ReviewDecisionChoices,
     ReviewTaskStatusChoices,
 )
-from apps.extraction.models import ExtractedFact, ReviewDecision, ReviewTask
+from apps.extraction.models import (
+    ExtractedFact,
+    ExtractionRun,
+    FieldSchema,
+    ReviewDecision,
+    ReviewTask,
+)
+from apps.extraction.services.fact_persistence import persist_extracted_fact
 from apps.extraction.services.publish import publish_variant_from_facts
 from apps.extraction.services.review_queue import build_review_tasks
 
@@ -24,6 +32,8 @@ from .serializers import (
     CreateReviewDecisionResponseSerializer,
     CreateReviewTaskRequestSerializer,
     CreateReviewTaskResponseSerializer,
+    IngestFactsRequestSerializer,
+    IngestFactsResponseSerializer,
     InternalReviewTaskSerializer,
     InternalVariantDetailSerializer,
     InternalVariantListItemSerializer,
@@ -222,6 +232,47 @@ class InternalVariantDetailView(generics.RetrieveAPIView):
             .select_related("primary_source_document")
             .prefetch_related("fees")
         )
+
+
+class InternalExtractionFactIngestView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, run_id):
+        serializer = IngestFactsRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        run = get_object_or_404(ExtractionRun, id=run_id)
+
+        try:
+            with transaction.atomic():
+                created = [
+                    persist_extracted_fact(
+                        run=run,
+                        field_path=item["field_path"],
+                        raw_value=item["raw_value"],
+                        page_no=item.get("page_no"),
+                        bbox=item.get("bbox"),
+                        confidence=item.get("confidence"),
+                    )
+                    for item in serializer.validated_data["facts"]
+                ]
+        except (DjangoValidationError, FieldSchema.DoesNotExist) as exc:
+            raise serializers.ValidationError({"detail": str(exc)}) from exc
+
+        response_serializer = IngestFactsResponseSerializer(
+            {
+                "created": [
+                    {
+                        "id": fact.id,
+                        "field_path": fact.field_schema.field_path,
+                        "status": fact.status,
+                        "value": fact.value_normalized,
+                    }
+                    for fact in created
+                ]
+            }
+        )
+        return Response(response_serializer.data, status=status.HTTP_201_CREATED)
 
 
 def _fact_status_for_decision(decision_value):
