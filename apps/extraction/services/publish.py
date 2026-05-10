@@ -5,6 +5,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.catalog.models import (
+    Benefit,
     EligibilityRule,
     Fee,
     InterestRate,
@@ -14,6 +15,7 @@ from apps.catalog.models import (
 )
 from apps.core.enums import (
     ApplicantTypeChoices,
+    BenefitKindChoices,
     ExtractedFactStatusChoices,
     FeeFrequencyChoices,
     FeeKindChoices,
@@ -79,6 +81,14 @@ INTEREST_RATE_FIELD_MAPPING = {
         "kind": InterestRateKindChoices.INSTALLMENT,
     },
 }
+BENEFIT_FIELD_MAPPING = {
+    "benefits.concierge": {"kind": BenefitKindChoices.CONCIERGE},
+    "benefits.insurance": {"kind": BenefitKindChoices.INSURANCE},
+    "benefits.buy1get1": {"kind": BenefitKindChoices.BUY1GET1},
+    "benefits.fuel": {"kind": BenefitKindChoices.FUEL},
+    "benefits.golf": {"kind": BenefitKindChoices.GOLF},
+    "benefits.discount": {"kind": BenefitKindChoices.DISCOUNT},
+}
 
 
 @transaction.atomic
@@ -100,6 +110,7 @@ def publish_variant_from_facts(card_id, fact_ids, user):
             *ELIGIBILITY_FIELD_MAPPING,
             *LOUNGE_ACCESS_FIELD_MAPPING,
             *INTEREST_RATE_FIELD_MAPPING,
+            *BENEFIT_FIELD_MAPPING,
         }:
             raise ValidationError(
                 f"Unsupported fact field for publishing: {fact.field_schema.field_path}"
@@ -173,6 +184,9 @@ def _apply_fact_to_variant(*, offer_variant, fact):
     if fact.field_schema.field_path in INTEREST_RATE_FIELD_MAPPING:
         _upsert_interest_rate_from_fact(offer_variant=offer_variant, fact=fact)
         return
+    if fact.field_schema.field_path in BENEFIT_FIELD_MAPPING:
+        _create_benefit_from_fact(offer_variant=offer_variant, fact=fact)
+        return
     raise ValidationError(
         f"Unsupported fact field for publishing: {fact.field_schema.field_path}"
     )
@@ -237,6 +251,21 @@ def _upsert_interest_rate_from_fact(*, offer_variant, fact):
             "source_locator": _build_source_locator(fact),
             "extracted_fact": fact,
         },
+    )
+
+
+def _create_benefit_from_fact(*, offer_variant, fact):
+    mapping = BENEFIT_FIELD_MAPPING[fact.field_schema.field_path]
+    normalized_value = fact.value_normalized
+    Benefit.objects.create(
+        offer_variant=offer_variant,
+        kind=mapping["kind"],
+        title=normalized_value.get("title") or fact.field_schema.description,
+        description=normalized_value.get("description", ""),
+        partner=normalized_value.get("partner", ""),
+        source_document=fact.source_document,
+        source_locator=_build_source_locator(fact),
+        extracted_fact=fact,
     )
 
 

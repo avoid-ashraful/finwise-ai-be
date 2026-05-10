@@ -7,6 +7,7 @@ from django.utils import timezone
 from apps.accounts.factories import UserFactory
 from apps.catalog.factories import BankFactory
 from apps.catalog.models import (
+    Benefit,
     CreditCard,
     EligibilityRule,
     Fee,
@@ -152,7 +153,10 @@ class TestPublishVariantFromFacts:
         assert Fee.objects.count() == 0
 
     def test_rejects_unsupported_fact_field_paths(self):
-        unsupported_fact = self._create_fact(field_path="benefits.concierge", amount="1.00")
+        unsupported_fact = self._create_fact(
+            field_path="rewards.cashback.monthly_cap",
+            amount="10000.00",
+        )
 
         with pytest.raises(ValidationError, match="Unsupported fact field"):
             publish_variant_from_facts(
@@ -293,3 +297,41 @@ class TestPublishVariantFromFacts:
         )
         assert purchase_rate.apr_yearly_pct == Decimal("36.0000")
         assert cash_advance_rate.apr_yearly_pct == Decimal("38.5000")
+
+    def test_publishes_benefit_rows_from_benefit_facts(self):
+        concierge_fact = self._create_fact(
+            field_path="benefits.concierge",
+            amount="1.00",
+            value_normalized={
+                "title": "24/7 Concierge",
+                "description": "Travel and dining assistance",
+            },
+        )
+        discount_fact = self._create_fact(
+            field_path="benefits.discount",
+            amount="1.00",
+            value_normalized={
+                "title": "Dining Discount",
+                "partner": "Bistro 42",
+                "description": "Up to 15% off on meals",
+            },
+        )
+
+        variant = publish_variant_from_facts(
+            card_id=self.card.id,
+            fact_ids=[concierge_fact.id, discount_fact.id],
+            user=self.user,
+        )
+
+        concierge_benefit = Benefit.objects.get(
+            offer_variant=variant,
+            kind="CONCIERGE",
+        )
+        discount_benefit = Benefit.objects.get(
+            offer_variant=variant,
+            kind="DISCOUNT",
+        )
+        assert concierge_benefit.title == "24/7 Concierge"
+        assert concierge_benefit.description == "Travel and dining assistance"
+        assert discount_benefit.title == "Dining Discount"
+        assert discount_benefit.partner == "Bistro 42"
