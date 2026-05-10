@@ -1,7 +1,8 @@
 from rest_framework import serializers
 
 from apps.catalog.models import CreditCard
-from apps.extraction.models import ExtractedFact
+from apps.core.enums import ExtractedFactStatusChoices, ReviewDecisionChoices
+from apps.extraction.models import ExtractedFact, ReviewTask
 
 
 class BankSummarySerializer(serializers.Serializer):
@@ -12,13 +13,14 @@ class BankSummarySerializer(serializers.Serializer):
 class PublicCardListSerializer(serializers.ModelSerializer):
     name = serializers.CharField(source="display_name")
     bank = BankSummarySerializer(read_only=True)
+    updated_at = serializers.DateTimeField()
 
     class Meta:
         model = CreditCard
         fields = ["slug", "name", "bank", "updated_at"]
 
 
-class FieldSummarySerializer(serializers.Serializer):
+class FactFieldSerializer(serializers.Serializer):
     path = serializers.CharField(source="field_schema.field_path")
     label = serializers.CharField(source="field_schema.description")
     data_type = serializers.CharField(source="field_schema.data_type")
@@ -26,11 +28,11 @@ class FieldSummarySerializer(serializers.Serializer):
 
 class FactSourceSerializer(serializers.Serializer):
     document_id = serializers.UUIDField(source="source_document_id")
-    url = serializers.URLField(source="source_document.url")
+    url = serializers.CharField(source="source_document.url")
     retrieved_at = serializers.DateTimeField(source="source_document.fetched_at")
     locator = serializers.SerializerMethodField()
 
-    def get_locator(self, obj: ExtractedFact) -> dict:
+    def get_locator(self, obj):
         return {
             "page": obj.page_no,
             "bbox": obj.bbox_json,
@@ -38,26 +40,22 @@ class FactSourceSerializer(serializers.Serializer):
 
 
 class FactReviewSerializer(serializers.Serializer):
-    decision = serializers.CharField(source="latest_decision")
+    decision = serializers.CharField()
 
 
-class PublicFactSerializer(serializers.ModelSerializer):
-    field = FieldSummarySerializer(source="*")
+class PublicCardFactSerializer(serializers.ModelSerializer):
+    field = FactFieldSerializer(source="*")
     value = serializers.JSONField(source="value_normalized")
     source = FactSourceSerializer(source="*")
-    review = FactReviewSerializer(source="*")
+    review = serializers.SerializerMethodField()
     confidence = serializers.DecimalField(max_digits=5, decimal_places=4)
 
     class Meta:
         model = ExtractedFact
-        fields = [
-            "field",
-            "value",
-            "value_text",
-            "confidence",
-            "source",
-            "review",
-        ]
+        fields = ["field", "value", "value_text", "confidence", "source", "review"]
+
+    def get_review(self, obj):
+        return {"decision": obj.latest_decision}
 
 
 class PublicCardDetailSerializer(serializers.ModelSerializer):
@@ -69,6 +67,89 @@ class PublicCardDetailSerializer(serializers.ModelSerializer):
         model = CreditCard
         fields = ["slug", "name", "bank", "facts"]
 
-    def get_facts(self, obj: CreditCard) -> list[dict]:
-        facts = getattr(obj, "approved_facts", [])
-        return PublicFactSerializer(facts, many=True).data
+    def get_facts(self, obj):
+        return PublicCardFactSerializer(obj.approved_facts, many=True).data
+
+
+class InternalReviewTaskFactSerializer(serializers.ModelSerializer):
+    field_path = serializers.CharField(source="field_schema.field_path")
+    value = serializers.JSONField(source="value_normalized")
+
+    class Meta:
+        model = ExtractedFact
+        fields = ["id", "field_path", "value", "value_text", "status"]
+
+
+class InternalReviewTaskCardSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    slug = serializers.CharField()
+    name = serializers.CharField(source="display_name")
+
+
+class InternalReviewTaskSerializer(serializers.ModelSerializer):
+    card = InternalReviewTaskCardSerializer(read_only=True)
+    document_id = serializers.UUIDField(source="source_document_id")
+    facts = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ReviewTask
+        fields = ["id", "card", "document_id", "status", "summary", "facts"]
+
+    def get_facts(self, obj):
+        facts = getattr(obj, "pending_facts", None)
+        if facts is None:
+            facts = getattr(obj.source_document, "pending_facts_cache", None)
+        if facts is None:
+            facts = ExtractedFact.objects.filter(
+                source_document=obj.source_document,
+                status=ExtractedFactStatusChoices.PENDING,
+            ).select_related("field_schema")
+        return InternalReviewTaskFactSerializer(facts, many=True).data
+
+
+class CreateReviewTaskRequestSerializer(serializers.Serializer):
+    document_id = serializers.UUIDField()
+
+
+class CreateReviewDecisionRequestSerializer(serializers.Serializer):
+    fact_id = serializers.UUIDField()
+    decision = serializers.ChoiceField(choices=ReviewDecisionChoices.choices)
+    reviewer_notes = serializers.CharField(required=False, allow_blank=True)
+    final_value_normalized = serializers.JSONField(required=False)
+
+    def validate(self, attrs):
+        if (
+            attrs["decision"] == ReviewDecisionChoices.EDIT
+            and "final_value_normalized" not in attrs
+        ):
+            raise serializers.ValidationError(
+                {"final_value_normalized": "This field is required when decision is EDIT."}
+            )
+        return attrs
+
+
+class CreatePublishRequestSerializer(serializers.Serializer):
+    fact_ids = serializers.ListField(child=serializers.UUIDField(), allow_empty=False)
+
+
+class CreateReviewDecisionResponseSerializer(serializers.Serializer):
+    decision_id = serializers.UUIDField()
+    fact_status = serializers.CharField()
+    task_status = serializers.CharField()
+
+
+class CreateReviewTaskResponseItemSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    status = serializers.CharField()
+    summary = serializers.CharField()
+
+
+class CreateReviewTaskResponseSerializer(serializers.Serializer):
+    tasks = CreateReviewTaskResponseItemSerializer(many=True)
+
+
+class PublishResponseSerializer(serializers.Serializer):
+    variant_id = serializers.UUIDField()
+    version = serializers.IntegerField()
+    status = serializers.CharField()
+    fee_count = serializers.IntegerField()

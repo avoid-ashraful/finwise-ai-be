@@ -1,11 +1,34 @@
-from django.db.models import OuterRef, Subquery
-from rest_framework import generics
+from django.db import transaction
+from django.db.models import OuterRef, Prefetch, Subquery
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from rest_framework import generics, status
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from apps.catalog.models import CreditCard
-from apps.core.enums import CardStatusChoices, ReviewDecisionChoices
-from apps.extraction.models import ExtractedFact, ReviewDecision
+from apps.core.enums import (
+    CardStatusChoices,
+    ExtractedFactStatusChoices,
+    ReviewDecisionChoices,
+    ReviewTaskStatusChoices,
+)
+from apps.extraction.models import ExtractedFact, ReviewDecision, ReviewTask
+from apps.extraction.services.publish import publish_variant_from_facts
+from apps.extraction.services.review_queue import build_review_tasks
 
-from .serializers import PublicCardDetailSerializer, PublicCardListSerializer
+from .serializers import (
+    CreatePublishRequestSerializer,
+    CreateReviewDecisionRequestSerializer,
+    CreateReviewDecisionResponseSerializer,
+    CreateReviewTaskRequestSerializer,
+    CreateReviewTaskResponseSerializer,
+    InternalReviewTaskSerializer,
+    PublicCardDetailSerializer,
+    PublicCardListSerializer,
+    PublishResponseSerializer,
+)
 
 
 class PublicCardListView(generics.ListAPIView):
@@ -41,3 +64,140 @@ class PublicCardDetailView(generics.RetrieveAPIView):
             .order_by("field_schema__field_path", "created_at")
         )
         return card
+
+
+class InternalReviewTaskListView(generics.ListAPIView):
+    serializer_class = InternalReviewTaskSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        pending_facts = Prefetch(
+            "source_document__facts",
+            queryset=(
+                ExtractedFact.objects.filter(status=ExtractedFactStatusChoices.PENDING)
+                .select_related("field_schema")
+                .order_by("field_schema__field_path", "created_at")
+            ),
+            to_attr="pending_facts_cache",
+        )
+        return (
+            ReviewTask.objects.filter(status=ReviewTaskStatusChoices.OPEN)
+            .select_related("card", "source_document")
+            .prefetch_related(pending_facts)
+            .order_by("opened_at")
+        )
+
+
+class InternalReviewTaskCreateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, card_id):
+        serializer = CreateReviewTaskRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        tasks = build_review_tasks(
+            card_id=card_id,
+            document_id=serializer.validated_data["document_id"],
+        )
+        response_serializer = CreateReviewTaskResponseSerializer(
+            {
+                "tasks": [
+                    {"id": task.id, "status": task.status, "summary": task.summary}
+                    for task in tasks
+                ]
+            }
+        )
+        return Response(response_serializer.data, status=status.HTTP_201_CREATED)
+
+
+class InternalReviewDecisionCreateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, task_id):
+        serializer = CreateReviewDecisionRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        task = get_object_or_404(ReviewTask, id=task_id, status=ReviewTaskStatusChoices.OPEN)
+        fact = get_object_or_404(
+            ExtractedFact,
+            id=serializer.validated_data["fact_id"],
+            source_document=task.source_document,
+            status=ExtractedFactStatusChoices.PENDING,
+        )
+        decision_value = serializer.validated_data["decision"]
+        final_value_normalized = serializer.validated_data.get("final_value_normalized", {})
+
+        with transaction.atomic():
+            if decision_value == ReviewDecisionChoices.EDIT:
+                fact.value_normalized = final_value_normalized
+
+            fact.status = _fact_status_for_decision(decision_value)
+            fact.reviewer = request.user
+            fact.reviewed_at = timezone.now()
+            if "reviewer_notes" in serializer.validated_data:
+                fact.reviewer_notes = serializer.validated_data["reviewer_notes"]
+            fact.save(
+                update_fields=[
+                    "value_normalized",
+                    "status",
+                    "reviewer",
+                    "reviewed_at",
+                    "reviewer_notes",
+                    "updated_at",
+                ]
+            )
+
+            decision = ReviewDecision.objects.create(
+                task=task,
+                extracted_fact=fact,
+                decision=decision_value,
+                final_value_normalized=(
+                    final_value_normalized if decision_value == ReviewDecisionChoices.EDIT else {}
+                ),
+                created_by=request.user,
+            )
+
+            has_pending = ExtractedFact.objects.filter(
+                source_document=task.source_document,
+                status=ExtractedFactStatusChoices.PENDING,
+            ).exists()
+            if not has_pending:
+                task.status = ReviewTaskStatusChoices.DONE
+                task.closed_at = timezone.now()
+                task.save(update_fields=["status", "closed_at", "updated_at"])
+
+        response_serializer = CreateReviewDecisionResponseSerializer(
+            {
+                "decision_id": decision.id,
+                "fact_status": fact.status,
+                "task_status": task.status,
+            }
+        )
+        return Response(response_serializer.data, status=status.HTTP_201_CREATED)
+
+
+class InternalPublishView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, card_id):
+        serializer = CreatePublishRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        variant = publish_variant_from_facts(
+            card_id=card_id,
+            fact_ids=serializer.validated_data["fact_ids"],
+            user=request.user,
+        )
+        response_serializer = PublishResponseSerializer(
+            {
+                "variant_id": variant.id,
+                "version": variant.version,
+                "status": variant.status,
+                "fee_count": variant.fees.count(),
+            }
+        )
+        return Response(response_serializer.data, status=status.HTTP_201_CREATED)
+
+
+def _fact_status_for_decision(decision_value):
+    if decision_value == ReviewDecisionChoices.REJECT:
+        return ExtractedFactStatusChoices.REJECTED
+    return ExtractedFactStatusChoices.APPROVED
