@@ -1,0 +1,156 @@
+from decimal import Decimal
+
+import pytest
+from django.core.exceptions import ValidationError
+from django.utils import timezone
+
+from apps.accounts.factories import UserFactory
+from apps.catalog.factories import BankFactory
+from apps.catalog.models import CreditCard, Fee, OfferVariant
+from apps.core.enums import (
+    CardStatusChoices,
+    ExtractedFactStatusChoices,
+    ExtractionRunStatusChoices,
+    FieldDataTypeChoices,
+    NetworkChoices,
+    OfferVariantStatusChoices,
+)
+from apps.extraction.models import ExtractedFact, ExtractionPrompt, ExtractionRun, FieldSchema
+from apps.extraction.services.publish import publish_variant_from_facts
+from apps.sources.factories import SourceDocumentFactory
+
+
+@pytest.mark.django_db
+class TestPublishVariantFromFacts:
+    def setup_method(self):
+        self.bank = BankFactory()
+        self.card = CreditCard.objects.create(
+            bank=self.bank,
+            slug="visa-platinum",
+            display_name="Visa Platinum",
+            network=NetworkChoices.VISA,
+            tier="PLATINUM",
+            status=CardStatusChoices.PUBLISHED,
+        )
+        self.document = SourceDocumentFactory(bank=self.bank)
+        self.prompt = ExtractionPrompt.objects.create(
+            key="card-facts",
+            version=1,
+            model_id="claude-4",
+            body="extract facts",
+        )
+        self.run = ExtractionRun.objects.create(
+            source_document=self.document,
+            prompt=self.prompt,
+            model_id="claude-4",
+            status=ExtractionRunStatusChoices.SUCCEEDED,
+            started_at=timezone.now(),
+            finished_at=timezone.now(),
+        )
+        self.user = UserFactory()
+
+    def _create_fact(
+        self,
+        *,
+        field_path: str,
+        amount: str,
+        status=ExtractedFactStatusChoices.APPROVED,
+    ):
+        schema, _ = FieldSchema.objects.get_or_create(
+            field_path=field_path,
+            defaults={
+                "data_type": FieldDataTypeChoices.JSON,
+                "validator_key": "",
+                "description": field_path,
+            },
+        )
+        return ExtractedFact.objects.create(
+            extraction_run=self.run,
+            source_document=self.document,
+            field_schema=schema,
+            value_text=amount,
+            value_normalized={"value": amount, "currency": "BDT"},
+            confidence=Decimal("0.9800"),
+            status=status,
+        )
+
+    def test_creates_first_published_variant_and_fee_rows(self):
+        annual_fee_fact = self._create_fact(field_path="fees.annual", amount="5000.00")
+        joining_fee_fact = self._create_fact(field_path="fees.joining", amount="1000.00")
+
+        variant = publish_variant_from_facts(
+            card_id=self.card.id,
+            fact_ids=[annual_fee_fact.id, joining_fee_fact.id],
+            user=self.user,
+        )
+
+        assert variant.card == self.card
+        assert variant.version == 1
+        assert variant.status == OfferVariantStatusChoices.PUBLISHED
+        assert variant.primary_source_document == self.document
+        assert variant.published_by == self.user
+        assert variant.supersedes is None
+        assert OfferVariant.objects.count() == 1
+        assert Fee.objects.filter(offer_variant=variant).count() == 2
+        annual_fee = Fee.objects.get(offer_variant=variant, kind="ANNUAL")
+        joining_fee = Fee.objects.get(offer_variant=variant, kind="JOINING")
+        assert annual_fee.amount_min == Decimal("5000.00")
+        assert annual_fee.currency == "BDT"
+        assert joining_fee.amount_min == Decimal("1000.00")
+        annual_fee_fact.refresh_from_db()
+        joining_fee_fact.refresh_from_db()
+        assert annual_fee_fact.applied_to_offer_variant == variant
+        assert joining_fee_fact.applied_to_offer_variant == variant
+
+    def test_supersedes_existing_published_variant_and_increments_version(self):
+        previous_variant = OfferVariant.objects.create(
+            card=self.card,
+            version=1,
+            status=OfferVariantStatusChoices.PUBLISHED,
+            effective_from=timezone.now().date(),
+            primary_source_document=self.document,
+            published_at=timezone.now(),
+            published_by=self.user,
+        )
+        fact = self._create_fact(field_path="fees.annual", amount="5500.00")
+
+        variant = publish_variant_from_facts(
+            card_id=self.card.id,
+            fact_ids=[fact.id],
+            user=self.user,
+        )
+
+        previous_variant.refresh_from_db()
+        assert variant.version == 2
+        assert variant.supersedes == previous_variant
+        assert previous_variant.status == OfferVariantStatusChoices.SUPERSEDED
+
+    def test_rejects_non_publishable_fact_statuses(self):
+        pending_fact = self._create_fact(
+            field_path="fees.annual",
+            amount="5000.00",
+            status=ExtractedFactStatusChoices.PENDING,
+        )
+
+        with pytest.raises(ValidationError, match="publishable"):
+            publish_variant_from_facts(
+                card_id=self.card.id,
+                fact_ids=[pending_fact.id],
+                user=self.user,
+            )
+
+        assert OfferVariant.objects.count() == 0
+        assert Fee.objects.count() == 0
+
+    def test_rejects_unsupported_fact_field_paths(self):
+        unsupported_fact = self._create_fact(field_path="benefits.concierge", amount="1.00")
+
+        with pytest.raises(ValidationError, match="Unsupported fact field"):
+            publish_variant_from_facts(
+                card_id=self.card.id,
+                fact_ids=[unsupported_fact.id],
+                user=self.user,
+            )
+
+        assert OfferVariant.objects.count() == 0
+        assert Fee.objects.count() == 0
