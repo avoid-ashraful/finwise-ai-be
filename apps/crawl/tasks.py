@@ -5,6 +5,7 @@ from django.utils import timezone
 from apps.core.enums import CrawlJobStatusChoices, CrawlRunStatusChoices, FetchMethodChoices
 from apps.crawl.fetcher.registry import get_fetcher
 from apps.crawl.models import CrawlJob, CrawlRun
+from apps.crawl.pipeline import document_text
 from apps.crawl.storage.document_writer import write_source_document
 from apps.crawl.strategies.registry import get_strategy
 
@@ -68,6 +69,20 @@ def run_crawl_job(job_id: str):
                 mime=result.content_type,
                 http_status=result.status_code,
             )
+            if document.fetched_at == started_at:
+                parsed = document_text.extract_parsed_text(
+                    content=result.body,
+                    mime_type=result.content_type,
+                    source_url=result.final_url,
+                )
+                ocr_text = ""
+                should_run_ocr = getattr(strategy, "should_run_ocr", None)
+                if should_run_ocr is not None and should_run_ocr(document, parsed.text):
+                    ocr_text = document_text.run_ocr_on_document_bytes(
+                        content=result.body,
+                        mime_type=result.content_type,
+                    )
+                document_text.persist_parsed_outputs(document=document, parsed=parsed, ocr_text=ocr_text)
             job.produced_source_document = document
             job.finished_at = timezone.now()
             job.status = (
