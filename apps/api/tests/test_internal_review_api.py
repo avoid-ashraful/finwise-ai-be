@@ -5,7 +5,16 @@ from django.utils import timezone
 
 from apps.accounts.factories import UserFactory
 from apps.catalog.factories import BankFactory
-from apps.catalog.models import CreditCard, Fee, OfferVariant
+from apps.catalog.models import (
+    Benefit,
+    CreditCard,
+    EligibilityRule,
+    Fee,
+    InterestRate,
+    LoungeAccessRule,
+    OfferVariant,
+    RewardScheme,
+)
 from apps.core.enums import (
     CardStatusChoices,
     ExtractedFactStatusChoices,
@@ -363,6 +372,46 @@ class TestInternalVariantAPI:
             source_document=self.document,
             source_locator="page=2",
         )
+        RewardScheme.objects.create(
+            offer_variant=variant,
+            kind="CASHBACK",
+            base_earn_rate=Decimal("5.0000"),
+            earn_unit="% per spend",
+            source_document=self.document,
+            source_locator="page=3",
+        )
+        EligibilityRule.objects.create(
+            offer_variant=variant,
+            applicant_type="SALARIED",
+            min_monthly_income_bdt=Decimal("60000.00"),
+            source_document=self.document,
+            source_locator="page=4",
+        )
+        LoungeAccessRule.objects.create(
+            offer_variant=variant,
+            program_name="Priority Pass",
+            geography_scope="INTERNATIONAL",
+            visit_count=4,
+            visit_period="PER_QUARTER",
+            source_document=self.document,
+            source_locator="page=5",
+        )
+        InterestRate.objects.create(
+            offer_variant=variant,
+            kind="PURCHASE",
+            apr_yearly_pct=Decimal("36.0000"),
+            source_document=self.document,
+            source_locator="page=6",
+        )
+        Benefit.objects.create(
+            offer_variant=variant,
+            kind="CONCIERGE",
+            title="24/7 Concierge",
+            description="Travel and dining assistance",
+            partner="Visa",
+            source_document=self.document,
+            source_locator="page=7",
+        )
         return variant
 
     def test_list_variants_returns_card_variants_newest_first(self, authed_api_client):
@@ -430,6 +479,64 @@ class TestInternalVariantAPI:
                     "currency": "BDT",
                     "frequency": "PER_YEAR",
                     "source_locator": "page=2",
+                }
+            ],
+            "reward_schemes": [
+                {
+                    "kind": "CASHBACK",
+                    "base_earn_rate": "5.0000",
+                    "earn_unit": "% per spend",
+                    "points_value_bdt": None,
+                    "monthly_cap": None,
+                    "expiry_months": None,
+                    "source_locator": "page=3",
+                }
+            ],
+            "eligibility_rules": [
+                {
+                    "applicant_type": "SALARIED",
+                    "min_monthly_income_bdt": "60000.00",
+                    "min_age": None,
+                    "max_age": None,
+                    "residency_requirement": "",
+                    "employment_requirement": "",
+                    "documents_required": [],
+                    "source_locator": "page=4",
+                }
+            ],
+            "lounge_rules": [
+                {
+                    "program_name": "Priority Pass",
+                    "geography_scope": "INTERNATIONAL",
+                    "visit_count": 4,
+                    "visit_period": "PER_QUARTER",
+                    "guest_policy": "",
+                    "activation_type": "",
+                    "activation_threshold_amount": None,
+                    "fee_after_limit": None,
+                    "currency": "BDT",
+                    "source_locator": "page=5",
+                }
+            ],
+            "interest_rates": [
+                {
+                    "kind": "PURCHASE",
+                    "apr_monthly_pct": None,
+                    "apr_yearly_pct": "36.0000",
+                    "min_pct": None,
+                    "max_pct": None,
+                    "source_locator": "page=6",
+                }
+            ],
+            "benefits": [
+                {
+                    "kind": "CONCIERGE",
+                    "title": "24/7 Concierge",
+                    "description": "Travel and dining assistance",
+                    "partner": "Visa",
+                    "valid_until": None,
+                    "terms_url": "",
+                    "source_locator": "page=7",
                 }
             ],
         }

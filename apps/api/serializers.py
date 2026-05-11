@@ -1,6 +1,15 @@
 from rest_framework import serializers
 
-from apps.catalog.models import CreditCard, Fee, OfferVariant
+from apps.catalog.models import (
+    Benefit,
+    CreditCard,
+    EligibilityRule,
+    Fee,
+    InterestRate,
+    LoungeAccessRule,
+    OfferVariant,
+    RewardScheme,
+)
 from apps.core.enums import ExtractedFactStatusChoices, ReviewDecisionChoices
 from apps.crawl.models import CrawlJob, CrawlRun
 from apps.extraction.models import ExtractedFact, ExtractionPrompt, ExtractionRun, ReviewTask
@@ -176,9 +185,87 @@ class InternalVariantFeeSerializer(serializers.ModelSerializer):
         fields = ["kind", "amount_min", "amount_max", "currency", "frequency", "source_locator"]
 
 
+class InternalVariantRewardSchemeSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = RewardScheme
+        fields = [
+            "kind",
+            "base_earn_rate",
+            "earn_unit",
+            "points_value_bdt",
+            "monthly_cap",
+            "expiry_months",
+            "source_locator",
+        ]
+
+
+class InternalVariantEligibilityRuleSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = EligibilityRule
+        fields = [
+            "applicant_type",
+            "min_monthly_income_bdt",
+            "min_age",
+            "max_age",
+            "residency_requirement",
+            "employment_requirement",
+            "documents_required",
+            "source_locator",
+        ]
+
+
+class InternalVariantLoungeAccessRuleSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = LoungeAccessRule
+        fields = [
+            "program_name",
+            "geography_scope",
+            "visit_count",
+            "visit_period",
+            "guest_policy",
+            "activation_type",
+            "activation_threshold_amount",
+            "fee_after_limit",
+            "currency",
+            "source_locator",
+        ]
+
+
+class InternalVariantInterestRateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = InterestRate
+        fields = [
+            "kind",
+            "apr_monthly_pct",
+            "apr_yearly_pct",
+            "min_pct",
+            "max_pct",
+            "source_locator",
+        ]
+
+
+class InternalVariantBenefitSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Benefit
+        fields = [
+            "kind",
+            "title",
+            "description",
+            "partner",
+            "valid_until",
+            "terms_url",
+            "source_locator",
+        ]
+
+
 class InternalVariantDetailSerializer(serializers.ModelSerializer):
     primary_source_document = PrimarySourceDocumentSerializer(read_only=True)
     fees = InternalVariantFeeSerializer(many=True, read_only=True)
+    reward_schemes = InternalVariantRewardSchemeSerializer(many=True, read_only=True)
+    eligibility_rules = InternalVariantEligibilityRuleSerializer(many=True, read_only=True)
+    lounge_rules = InternalVariantLoungeAccessRuleSerializer(many=True, read_only=True)
+    interest_rates = InternalVariantInterestRateSerializer(many=True, read_only=True)
+    benefits = InternalVariantBenefitSerializer(many=True, read_only=True)
 
     class Meta:
         model = OfferVariant
@@ -190,6 +277,11 @@ class InternalVariantDetailSerializer(serializers.ModelSerializer):
             "published_at",
             "primary_source_document",
             "fees",
+            "reward_schemes",
+            "eligibility_rules",
+            "lounge_rules",
+            "interest_rates",
+            "benefits",
         ]
 
 

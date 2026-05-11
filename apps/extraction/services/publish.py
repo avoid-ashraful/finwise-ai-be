@@ -187,9 +187,7 @@ def _apply_fact_to_variant(*, offer_variant, fact):
     if fact.field_schema.field_path in BENEFIT_FIELD_MAPPING:
         _create_benefit_from_fact(offer_variant=offer_variant, fact=fact)
         return
-    raise ValidationError(
-        f"Unsupported fact field for publishing: {fact.field_schema.field_path}"
-    )
+    raise ValidationError(f"Unsupported fact field for publishing: {fact.field_schema.field_path}")
 
 
 def _upsert_reward_scheme_from_fact(*, offer_variant, fact):
