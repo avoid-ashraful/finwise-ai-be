@@ -5,6 +5,7 @@ from .views import (
     InternalCrawlRunDetailView,
     InternalCrawlRunListView,
     InternalDashboardView,
+    InternalObservabilityView,
     InternalExtractionFactIngestView,
     InternalExtractionRunDetailView,
     InternalExtractionRunListCreateView,
@@ -16,15 +17,27 @@ from .views import (
     InternalSourceDocumentUploadView,
     InternalVariantDetailView,
     InternalVariantListView,
+    PublicBankListView,
     PublicCardDetailView,
+    PublicCardHistoryView,
     PublicCardListView,
+    PublicCardSourcesView,
+    PublicCompareView,
+    PublicDataIssueReportView,
+    PublicRecentChangesView,
 )
 
 app_name = "api"
 
 urlpatterns = [
+    path("v1/banks/", PublicBankListView.as_view(), name="bank-list"),
     path("v1/cards/", PublicCardListView.as_view(), name="card-list"),
+    path("v1/compare/", PublicCompareView.as_view(), name="card-compare"),
+    path("v1/recent-changes/", PublicRecentChangesView.as_view(), name="recent-changes"),
+    path("v1/data-issues/", PublicDataIssueReportView.as_view(), name="data-issue-create"),
     path("v1/cards/<slug:slug>/", PublicCardDetailView.as_view(), name="card-detail"),
+    path("v1/cards/<slug:slug>/sources/", PublicCardSourcesView.as_view(), name="card-sources"),
+    path("v1/cards/<slug:slug>/history/", PublicCardHistoryView.as_view(), name="card-history"),
     path(
         "v1/internal/crawl-runs/",
         InternalCrawlRunListView.as_view(),
@@ -54,6 +67,11 @@ urlpatterns = [
         "v1/internal/dashboard/",
         InternalDashboardView.as_view(),
         name="internal-dashboard",
+    ),
+    path(
+        "v1/internal/observability/",
+        InternalObservabilityView.as_view(),
+        name="internal-observability",
     ),
     path(
         "v1/internal/extraction-runs/<uuid:run_id>/",

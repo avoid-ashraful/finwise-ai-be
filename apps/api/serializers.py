@@ -1,5 +1,6 @@
 from rest_framework import serializers
 
+from apps.api.models import DataIssueReport
 from apps.catalog.models import (
     Benefit,
     CreditCard,
@@ -80,6 +81,97 @@ class PublicCardDetailSerializer(serializers.ModelSerializer):
 
     def get_facts(self, obj):
         return PublicCardFactSerializer(obj.approved_facts, many=True).data
+
+
+class PublicBankListSerializer(serializers.Serializer):
+    slug = serializers.CharField()
+    name = serializers.CharField()
+    official_url = serializers.CharField()
+    card_count = serializers.IntegerField()
+
+
+class PublicCompareResponseSerializer(serializers.Serializer):
+    cards = PublicCardDetailSerializer(many=True)
+
+
+class PublicCardSourcesItemSerializer(serializers.Serializer):
+    document_id = serializers.UUIDField()
+    url = serializers.CharField()
+    retrieved_at = serializers.DateTimeField()
+    fact_paths = serializers.ListField(child=serializers.CharField())
+
+
+class PublicCardSourcesResponseSerializer(serializers.Serializer):
+    sources = PublicCardSourcesItemSerializer(many=True)
+
+
+class PublicCardHistorySourceSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    url = serializers.CharField()
+
+
+class PublicCardHistoryItemSerializer(serializers.Serializer):
+    variant_id = serializers.UUIDField(source="id")
+    version = serializers.IntegerField()
+    status = serializers.CharField()
+    effective_from = serializers.DateField()
+    published_at = serializers.DateTimeField(allow_null=True)
+    fee_count = serializers.IntegerField()
+    source_document = serializers.SerializerMethodField()
+    is_stale = serializers.BooleanField()
+
+    def get_source_document(self, obj):
+        if obj.primary_source_document is None:
+            return None
+        return {
+            "id": obj.primary_source_document_id,
+            "url": obj.primary_source_document.url,
+        }
+
+
+class PublicCardHistoryResponseSerializer(serializers.Serializer):
+    history = PublicCardHistoryItemSerializer(many=True)
+
+
+class RecentChangeCardSerializer(serializers.Serializer):
+    slug = serializers.CharField()
+    name = serializers.CharField(source="display_name")
+
+
+class RecentChangeSourceDocumentSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    url = serializers.CharField()
+
+
+class RecentChangeItemSerializer(serializers.Serializer):
+    variant_id = serializers.UUIDField(source="id")
+    version = serializers.IntegerField()
+    published_at = serializers.DateTimeField()
+    card = RecentChangeCardSerializer()
+    source_document = RecentChangeSourceDocumentSerializer(source="primary_source_document")
+
+
+class ObservabilitySummarySerializer(serializers.Serializer):
+    stale_cards = serializers.IntegerField()
+    stale_source_documents = serializers.IntegerField()
+    failed_crawl_jobs = serializers.IntegerField()
+    open_data_issues = serializers.IntegerField()
+    auto_approved_facts = serializers.IntegerField()
+    staleness_threshold_days = serializers.IntegerField()
+
+
+class CreateDataIssueReportRequestSerializer(serializers.Serializer):
+    card_slug = serializers.SlugField()
+    field_path = serializers.CharField(required=False, allow_blank=True)
+    source_url = serializers.URLField(required=False, allow_blank=True)
+    detail = serializers.CharField()
+    reporter_email = serializers.EmailField(required=False, allow_blank=True)
+
+
+class DataIssueReportSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = DataIssueReport
+        fields = ["id", "card_slug", "field_path", "source_url", "detail", "reporter_email", "status"]
 
 
 class InternalReviewTaskFactSerializer(serializers.ModelSerializer):

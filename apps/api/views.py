@@ -1,5 +1,5 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import models, transaction
 from django.db.models import Count, OuterRef, Prefetch, Subquery
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -8,9 +8,11 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.api.models import DataIssueReport
 from apps.catalog.models import Bank, CreditCard, OfferVariant
 from apps.core.enums import (
     CardStatusChoices,
+    CrawlJobStatusChoices,
     ExtractedFactStatusChoices,
     ExtractionRunStatusChoices,
     FetchMethodChoices,
@@ -18,7 +20,7 @@ from apps.core.enums import (
     ReviewDecisionChoices,
     ReviewTaskStatusChoices,
 )
-from apps.crawl.models import CrawlRun
+from apps.crawl.models import CrawlJob, CrawlRun
 from apps.crawl.services import create_crawl_run
 from apps.crawl.storage.document_writer import write_source_document
 from apps.crawl.tasks import run_crawl_run
@@ -40,6 +42,7 @@ from .serializers import (
     CrawlRunDetailSerializer,
     CrawlRunListItemSerializer,
     CreateCrawlRunRequestSerializer,
+    CreateDataIssueReportRequestSerializer,
     CreateExtractionRunRequestSerializer,
     CreatePublishRequestSerializer,
     CreateReviewDecisionRequestSerializer,
@@ -47,6 +50,7 @@ from .serializers import (
     CreateReviewTaskRequestSerializer,
     CreateReviewTaskResponseSerializer,
     DashboardSummarySerializer,
+    DataIssueReportSerializer,
     ExtractionRunDetailSerializer,
     ExtractionRunSummarySerializer,
     IngestFactsRequestSerializer,
@@ -54,12 +58,20 @@ from .serializers import (
     InternalReviewTaskSerializer,
     InternalVariantDetailSerializer,
     InternalVariantListItemSerializer,
+    ObservabilitySummarySerializer,
+    PublicBankListSerializer,
     PublicCardDetailSerializer,
+    PublicCardHistoryResponseSerializer,
     PublicCardListSerializer,
+    PublicCardSourcesResponseSerializer,
+    PublicCompareResponseSerializer,
     PublishResponseSerializer,
+    RecentChangeItemSerializer,
     SourceDocumentSummarySerializer,
     SourceDocumentUploadRequestSerializer,
 )
+
+STALENESS_THRESHOLD_DAYS = 90
 
 
 class InternalCrawlRunListView(generics.ListCreateAPIView):
@@ -220,6 +232,24 @@ class InternalDashboardView(APIView):
         return Response(DashboardSummarySerializer(payload).data)
 
 
+class InternalObservabilityView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        stale_before = timezone.now() - timezone.timedelta(days=STALENESS_THRESHOLD_DAYS)
+        payload = {
+            "stale_cards": CreditCard.objects.filter(last_verified_at__lt=stale_before).count(),
+            "stale_source_documents": SourceDocument.objects.filter(last_seen_at__lt=stale_before).count(),
+            "failed_crawl_jobs": CrawlJob.objects.filter(status=CrawlJobStatusChoices.FAILED).count(),
+            "open_data_issues": DataIssueReport.objects.filter(status=DataIssueReport.Status.OPEN).count(),
+            "auto_approved_facts": ExtractedFact.objects.filter(
+                status=ExtractedFactStatusChoices.AUTO_APPROVED
+            ).count(),
+            "staleness_threshold_days": STALENESS_THRESHOLD_DAYS,
+        }
+        return Response(ObservabilitySummarySerializer(payload).data)
+
+
 class InternalCardAuditView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -276,6 +306,18 @@ class PublicCardListView(generics.ListAPIView):
         )
 
 
+class PublicBankListView(generics.ListAPIView):
+    serializer_class = PublicBankListSerializer
+
+    def get_queryset(self):
+        return (
+            Bank.objects.filter(is_active=True, cards__status=CardStatusChoices.PUBLISHED)
+            .annotate(card_count=Count("cards", filter=models.Q(cards__status=CardStatusChoices.PUBLISHED)))
+            .order_by("name")
+            .distinct()
+        )
+
+
 class PublicCardDetailView(generics.RetrieveAPIView):
     serializer_class = PublicCardDetailSerializer
     lookup_field = "slug"
@@ -284,20 +326,101 @@ class PublicCardDetailView(generics.RetrieveAPIView):
         return CreditCard.objects.filter(status=CardStatusChoices.PUBLISHED).select_related("bank")
 
     def get_object(self):
-        card = super().get_object()
-        latest_decision = ReviewDecision.objects.filter(
-            extracted_fact=OuterRef("pk"),
-            task__card=card,
-        ).order_by("-created_at")
-        card.approved_facts = list(
-            ExtractedFact.objects.annotate(
-                latest_decision=Subquery(latest_decision.values("decision")[:1])
+        return _load_public_card_with_approved_facts(super().get_object())
+
+
+class PublicCompareView(APIView):
+    def get(self, request):
+        slugs = [slug.strip() for slug in request.query_params.get("cards", "").split(",") if slug.strip()]
+        cards = []
+        for slug in slugs:
+            card = get_object_or_404(
+                CreditCard.objects.filter(status=CardStatusChoices.PUBLISHED).select_related("bank"),
+                slug=slug,
             )
-            .filter(latest_decision=ReviewDecisionChoices.APPROVE)
-            .select_related("field_schema", "source_document")
-            .order_by("field_schema__field_path", "created_at")
+            cards.append(_load_public_card_with_approved_facts(card))
+        return Response(PublicCompareResponseSerializer({"cards": cards}).data)
+
+
+class PublicCardSourcesView(APIView):
+    def get(self, request, slug):
+        card = get_object_or_404(
+            CreditCard.objects.filter(status=CardStatusChoices.PUBLISHED).select_related("bank"),
+            slug=slug,
         )
-        return card
+        card = _load_public_card_with_approved_facts(card)
+        grouped_sources = {}
+        for fact in card.approved_facts:
+            entry = grouped_sources.setdefault(
+                str(fact.source_document_id),
+                {
+                    "document_id": fact.source_document_id,
+                    "url": fact.source_document.url,
+                    "retrieved_at": fact.source_document.fetched_at,
+                    "fact_paths": [],
+                },
+            )
+            entry["fact_paths"].append(fact.field_schema.field_path)
+        for entry in grouped_sources.values():
+            entry["fact_paths"] = sorted(set(entry["fact_paths"]))
+        payload = {"sources": list(grouped_sources.values())}
+        return Response(PublicCardSourcesResponseSerializer(payload).data)
+
+
+class PublicCardHistoryView(APIView):
+    def get(self, request, slug):
+        card = get_object_or_404(
+            CreditCard.objects.filter(status=CardStatusChoices.PUBLISHED).select_related("bank"),
+            slug=slug,
+        )
+        stale_before = timezone.now() - timezone.timedelta(days=STALENESS_THRESHOLD_DAYS)
+        history = []
+        for variant in (
+            OfferVariant.objects.filter(card=card)
+            .select_related("primary_source_document")
+            .annotate(fee_count=Count("fees"))
+            .order_by("-version")
+        ):
+            last_seen_at = getattr(variant.primary_source_document, "last_seen_at", None)
+            variant.is_stale = last_seen_at is None or last_seen_at < stale_before
+            history.append(variant)
+        return Response(PublicCardHistoryResponseSerializer({"history": history}).data)
+
+
+class PublicRecentChangesView(generics.ListAPIView):
+    serializer_class = RecentChangeItemSerializer
+
+    def get_queryset(self):
+        return (
+            OfferVariant.objects.filter(status=OfferVariantStatusChoices.PUBLISHED, published_at__isnull=False)
+            .select_related("card", "primary_source_document")
+            .order_by("-published_at", "-version")[:20]
+        )
+
+
+class PublicDataIssueReportView(APIView):
+    def post(self, request):
+        serializer = CreateDataIssueReportRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        get_object_or_404(CreditCard, slug=serializer.validated_data["card_slug"])
+        issue = DataIssueReport.objects.create(**serializer.validated_data)
+        return Response(DataIssueReportSerializer(issue).data, status=status.HTTP_201_CREATED)
+
+
+def _load_public_card_with_approved_facts(card: CreditCard) -> CreditCard:
+    latest_decision = ReviewDecision.objects.filter(
+        extracted_fact=OuterRef("pk"),
+        task__card=card,
+    ).order_by("-created_at")
+    card.approved_facts = list(
+        ExtractedFact.objects.annotate(
+            latest_decision=Subquery(latest_decision.values("decision")[:1])
+        )
+        .filter(latest_decision=ReviewDecisionChoices.APPROVE)
+        .select_related("field_schema", "source_document")
+        .order_by("field_schema__field_path", "created_at")
+    )
+    return card
 
 
 class InternalReviewTaskListView(generics.ListAPIView):
